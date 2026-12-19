@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+#
+# brevo-alert - deliver one transactional email through the Brevo API.
+#
+# Shared delivery helper for host monitoring and alert scripts. It owns the
+# Brevo credentials, transport, and delivery log; callers own their detection,
+# cooldown/rate-limit rules, and message content.
+#
+# Usage:
+#   brevo-alert --subject "Subject" [--dry-run] [--config PATH] < body
+#   brevo-alert --test [--dry-run] [--config PATH]
+#
+# Configuration: /etc/brevo-alert/brevo.env (root:root, mode 600)
+#   BREVO_API_KEY=...
+#   BREVO_SENDER_EMAIL=verified-sender@example.com
+#   ALERT_RECIPIENT_EMAIL=you@example.com
+#   BREVO_SENDER_NAME=optional-display-name
+#
+# Exit status: 0 = sent or dry-run preview, 1 = transport/Brevo failure,
+#              2 = usage or configuration error.
+
+set -uo pipefail
+umask 077
+
+if [[ -z ${PATH:-} ]]; then
+    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+fi
+
+readonly DEFAULT_CONFIG_FILE="${BREVO_ALERT_CONFIG:-/etc/brevo-alert/brevo.env}"
+readonly LOG_FILE="${BREVO_ALERT_LOG:-/var/log/brevo-alert.log}"
+readonly API_URL="https://api.brevo.com/v3/smtp/email"
+
+CONFIG_FILE="$DEFAULT_CONFIG_FILE"
+SUBJECT=""
+DRY_RUN=0
+TEST_MODE=0
+
+usage() {
+    cat <<'EOF'
+Usage: brevo-alert --subject "Subject" [--dry-run] [--config PATH]
+       brevo-alert --test [--dry-run] [--config PATH]
+
+  --subject TEXT   Email subject; the body is read from standard input
+  --test           Send a fixed delivery test email (no body on stdin)
+  --dry-run        Validate configuration and print the email; send nothing
+  --config PATH    Credentials file (default: /etc/brevo-alert/brevo.env)
+  -h, --help       Show this help
+
+Exit status: 0 sent/dry-run, 1 delivery failure, 2 usage/configuration error.
+EOF
+}
+
+die() {
+    printf 'brevo-alert: %s\n' "$*" >&2
+    exit 2
+}
+
+log() {
+    local line
+    line="$(date '+%Y-%m-%d %H:%M:%S') [$$] $*"
+    printf '%s\n' "$line" >>"$LOG_FILE" 2>/dev/null || true
+    logger -t brevo-alert -- "$*" 2>/dev/null || true
+}
+
+host_label() {
+    local name
+    name="$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'host')"
+    printf '%s' "${name%%.*}"
+}
+
+parse_args() {
+    while (($#)); do
+        case "$1" in
+            --subject)
+                [[ $# -ge 2 && -n $2 ]] || die "--subject requires a non-empty value"
+                SUBJECT=$2
+                shift 2
+                ;;
+            --config)
+                [[ $# -ge 2 && -n $2 ]] || die "--config requires a path"
+                CONFIG_FILE=$2
+                shift 2
+                ;;
+            --dry-run)
+                DRY_RUN=1
+                shift
+                ;;
+            --test)
+                TEST_MODE=1
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --)
+                shift
+                (($# == 0)) || die "unexpected argument: $1"
+                break
+                ;;
+            *)
+                die "unknown option: $1 (see --help)"
+                ;;
+        esac
+    done
+
+    if (( TEST_MODE )); then
+        [[ -z $SUBJECT ]] || die "--test cannot be combined with --subject"
+    else
+        [[ -n $SUBJECT ]] || die "--subject is required (or use --test)"
+    fi
+    [[ $SUBJECT != *$'\n'* && $SUBJECT != *$'\r'* ]] \
+        || die "--subject must not contain newlines"
+}
+
+load_config() {
+    local info owner mode
+
+    [[ ! -L $CONFIG_FILE ]] || die "config must not be a symlink: $CONFIG_FILE"
+    [[ -f $CONFIG_FILE ]] || die "config not found: $CONFIG_FILE"
+    [[ -r $CONFIG_FILE ]] || die "config not readable: $CONFIG_FILE"
+
+    info="$(stat -c '%u:%a' -- "$CONFIG_FILE" 2>/dev/null)" \
+        || die "cannot inspect config: $CONFIG_FILE"
+    [[ $info =~ ^([0-9]+):([0-7]+)$ ]] || die "invalid config metadata: $CONFIG_FILE"
+    owner=${BASH_REMATCH[1]}
+    mode=${BASH_REMATCH[2]}
+    (( owner == EUID )) || die "config must be owned by uid $EUID (found $owner): $CONFIG_FILE"
+    (( (8#$mode & 077) == 0 )) \
+        || die "config has insecure mode $mode (use 600): $CONFIG_FILE"
+
+    # Restore CLI options in case the sourced file assigns similarly named vars.
+    local cli_config=$CONFIG_FILE cli_subject=$SUBJECT
+    local cli_dry_run=$DRY_RUN cli_test_mode=$TEST_MODE
+
+    BREVO_API_KEY=""
+    BREVO_SENDER_EMAIL=""
+    BREVO_SENDER_NAME=""
+    ALERT_RECIPIENT_EMAIL=""
+    # shellcheck source=/dev/null
+    . "$CONFIG_FILE" || die "cannot load config: $CONFIG_FILE"
+
+    CONFIG_FILE=$cli_config
+    SUBJECT=$cli_subject
+    DRY_RUN=$cli_dry_run
+    TEST_MODE=$cli_test_mode
+
+    [[ -n ${BREVO_API_KEY:-} ]] || die "BREVO_API_KEY is empty in $CONFIG_FILE"
+    [[ -n ${BREVO_SENDER_EMAIL:-} ]] || die "BREVO_SENDER_EMAIL is empty in $CONFIG_FILE"
+    [[ -n ${ALERT_RECIPIENT_EMAIL:-} ]] || die "ALERT_RECIPIENT_EMAIL is empty in $CONFIG_FILE"
+    SENDER_NAME="${BREVO_SENDER_NAME:-$(host_label)}"
+}
+
+build_test_subject() {
+    printf '[%s] brevo-alert delivery test' "$(host_label)"
+}
+
+build_test_body() {
+    cat <<EOF
+This is a delivery test from brevo-alert on $(host_label).
+
+Sender:    ${SENDER_NAME} <${BREVO_SENDER_EMAIL}>
+Recipient: ${ALERT_RECIPIENT_EMAIL}
+
+If you received this message, Brevo API delivery is working.
+EOF
+}
+
+preview_email() {
+    local subject=$1 body=$2
+    printf '%s\n' "--- DRY RUN: email not sent ---"
+    printf 'To: %s\nSubject: %s\n\n%s\n' \
+        "$ALERT_RECIPIENT_EMAIL" "$subject" "$body"
+}
+
+send_email() {
+    local subject=$1 body=$2 payload response err http_code rc message_id detail
+
+    command -v jq >/dev/null 2>&1 || die "jq not found (install jq)"
+    command -v curl >/dev/null 2>&1 || die "curl not found (install curl)"
+
+    payload="$(jq -nc \
+        --arg sender_name "$SENDER_NAME" \
+        --arg sender_email "$BREVO_SENDER_EMAIL" \
+        --arg recipient "$ALERT_RECIPIENT_EMAIL" \
+        --arg subject "$subject" \
+        --arg body "$body" \
+        '{sender:{name:$sender_name,email:$sender_email},
+          to:[{email:$recipient}],
+          subject:$subject,
+          textContent:$body}')" \
+        || { log "ERROR: jq could not build the Brevo payload"; return 1; }
+
+    response="$(mktemp)" || { log "ERROR: mktemp failed"; return 1; }
+    err="$(mktemp)" || { log "ERROR: mktemp failed"; rm -f "$response"; return 1; }
+
+    # The API key is passed to curl through a header file on a file
+    # descriptor, so it never appears in the process argument list.
+    http_code="$(printf '%s' "$payload" | curl \
+        -sS --max-time 20 --connect-timeout 5 \
+        --retry 2 --retry-delay 2 \
+        --fail-with-body \
+        -o "$response" -w '%{http_code}' \
+        -X POST "$API_URL" \
+        -H @<(printf 'accept: application/json\napi-key: %s\ncontent-type: application/json\n' "$BREVO_API_KEY") \
+        --data-binary @- 2>"$err")"
+    rc=$?
+
+    if (( rc != 0 )) || [[ ! $http_code =~ ^20[0-2]$ ]]; then
+        detail="$(tr '\n' ' ' <"$err" | tr -s ' ' | cut -c1-200)"
+        log "ERROR: Brevo send failed (curl=$rc http=${http_code:-none}): $(tr -d '\n' <"$response" | cut -c1-300) ${detail}"
+        rm -f "$response" "$err"
+        return 1
+    fi
+
+    message_id="$(jq -r '.messageId // empty' "$response" 2>/dev/null || true)"
+    if [[ -z $message_id ]]; then
+        log "ERROR: Brevo response missing messageId (http=$http_code)"
+        rm -f "$response" "$err"
+        return 1
+    fi
+
+    log "sent: $subject (http=$http_code messageId=$message_id)"
+    rm -f "$response" "$err"
+    return 0
+}
+
+main() {
+    local subject body
+
+    parse_args "$@"
+    load_config
+
+    if (( TEST_MODE )); then
+        subject="$(build_test_subject)"
+        body="$(build_test_body)"
+    else
+        subject=$SUBJECT
+        body="$(cat)"
+        [[ -n $body ]] || die "email body is empty (provide it on standard input)"
+    fi
+
+    if (( DRY_RUN )); then
+        preview_email "$subject" "$body"
+        return 0
+    fi
+
+    send_email "$subject" "$body"
+    return $?
+}
+
+main "$@"
