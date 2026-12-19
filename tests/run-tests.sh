@@ -233,14 +233,14 @@ filtered="$(filter_config "$TMP/legacy-uu.conf")"
 check "migration keeps reboot reminder tuning" grep -qxF 'REBOOT_REMIND_HOURS=12' <<<"$filtered"
 
 # Escaping in the generated canonical config must round-trip shell values.
-printf 'api$key`"\\\n' >"$TMP/key-raw"
-raw_key="$(cat "$TMP/key-raw")"
+printf 'api$key`"\\\n\n' >"$TMP/key-raw"
+IFS= read -r -d '' raw_key <"$TMP/key-raw" || true
 API_KEY="$raw_key" SENDER='sender@example.com' RECIPIENT='to@example.com' SENDER_NAME='My Host'
 # Use the script's helper directly in this shell.
 SENDER="$SENDER" RECIPIENT="$RECIPIENT" SENDER_NAME="$SENDER_NAME" write_canonical_config "$TMP/generated.env"
 chmod 600 "$TMP/generated.env"
-loaded_key="$(bash -c 'set -u; . "$1"; printf "%s" "$BREVO_API_KEY"' _ "$TMP/generated.env")"
-check "canonical config round-trips special API key" test "$loaded_key" = "$raw_key"
+bash -c 'set -u; . "$1"; printf "%s" "$BREVO_API_KEY"' _ "$TMP/generated.env" >"$TMP/loaded-key"
+check "canonical config round-trips special API key and trailing newlines" cmp -s "$TMP/key-raw" "$TMP/loaded-key"
 check "canonical config keeps recipient" bash -c 'set -u; . "$1"; [[ $ALERT_RECIPIENT_EMAIL == to@example.com && $BREVO_SENDER_NAME == "My Host" ]]' _ "$TMP/generated.env"
 
 # New source checks for migration credentials.
