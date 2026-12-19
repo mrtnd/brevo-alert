@@ -163,77 +163,6 @@ credentials:
   unattended-upgrades and pending-reboot alerts; owns
   `/run/reboot-required` reminders.
 
-## Migrating from separate Brevo configs
-
-`migrate-existing.sh` converts an existing host that has the old split
-installations (each project with its own Brevo credentials in
-`/etc/monit/brevo.env`, `/etc/authwatch.conf` and/or
-`/etc/uu-brevo-notify.conf`) to this shared setup. It is meant to be run by
-you with `sudo`:
-
-```sh
-# From the updated brevo-alert checkout, with sibling checkouts of the
-# updated monit-brevo, authwatch and uu-brevo-notify repositories:
-cd /home/martin/brevo-alert
-sudo ./migrate-existing.sh --dry-run   # read-only plan; no writes or mail
-sudo ./migrate-existing.sh             # apply; no test email by default
-# optional, after everything else succeeded:
-sudo ./migrate-existing.sh --send-test
-```
-
-If the repositories live elsewhere, pass `--monit-dir PATH`,
-`--authwatch-dir PATH` and/or `--uu-dir PATH`. The script requires root even
-for `--dry-run` because it reads root-only configs; dry-run only prints the
-plan and never displays credential values. It is idempotent and re-runnable.
-
-What it does:
-
-1. Finds credentials without printing or logging them: prefers an already
-   installed `/etc/brevo-alert/brevo.env`, then `/etc/monit/brevo.env`, then
-   legacy credentials in `/etc/authwatch.conf` or `/etc/uu-brevo-notify.conf`.
-   Credential source files must be root-owned and not group/world accessible.
-2. Creates a root-only backup directory under
-   `/root/brevo-alert-migration-<timestamp>.*` (contains old credential files;
-   delete it once you are satisfied) and records which files existed.
-3. Installs the shared `brevo-alert` CLI/config via this repo's `install.sh
-   --skip-test`, then validates with `brevo-alert --test --dry-run` (no mail).
-4. Installs the updated `authwatch.sh` and unit, rewrites `/etc/authwatch.conf`
-   to tuning-only (credential assignments removed, values preserved;
-   comments dropped), reloads systemd and restarts `authwatch` only if it was
-   active.
-5. Rewrites `/etc/uu-brevo-notify.conf` to tuning-only (preserving
-   `REBOOT_REMIND_HOURS`, default `0`), then runs `uu-brevo-notify`'s
-   `install.sh` to install scripts/units and enable the timer. The reboot
-   check is owned by this component, not Monit.
-6. Runs `monit-brevo`'s `install.sh --skip-test`; regenerated
-   `/etc/monit/conf.d/extra-checks` no longer contains the
-   `/run/reboot-required` check, while Monit is restarted with the updated
-   alert wrapper using shared delivery.
-7. Verifies shared config permissions (`600 root:root`), validates the shared
-   tool in dry-run mode, confirms legacy credential assignments are gone from
-   both tuning configs and no reboot check remains in Monit, then removes the
-   obsolete `/etc/monit/brevo.env`. State directories and logs are preserved.
-8. Prints service/log/backup status. Only `--send-test` sends a real test
-   email, at the very end, after all checks pass. Nothing is rebooted.
-
-The script never rewrites `/etc/brevo-alert/brevo.env` if it already exists,
-never prints secret values, and leaves old tuning configs usable if re-run.
-If any step fails, temp files are cleaned, backups remain under `/root`, and
-the failing step's error is shown. After success, verify and clean up old logs
-as needed:
-
-```sh
-sudo /usr/local/bin/brevo-alert --test --dry-run
-sudo /usr/local/bin/uu-brevo-notify.sh test --dry-run
-sudo monit status
-systemctl status authwatch uu-reboot-notify.timer
-tail -n 20 /var/log/brevo-alert.log
-```
-
-(The Monit wrapper sends a real test through `monit-brevo-alert.sh TEST`; use
-`sudo brevo-alert --test --dry-run` for a no-mail validation of the shared
-path.)
-
 ## Repository layout
 
 ```
@@ -242,7 +171,6 @@ path.)
 ├── brevo.env.example         credentials template (placeholders only)
 ├── install.sh                shared installer (--dry-run, --skip-test, --env-file)
 ├── logrotate-brevo-alert     shared delivery log rotation
-├── migrate-existing.sh       migrator for the old split installations
 ├── tests/run-tests.sh        offline transport/config tests (stub curl)
 └── .github/workflows/mermaid.yml
 ```
